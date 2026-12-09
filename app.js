@@ -167,28 +167,45 @@ async function ensureModels() {
   return S.settings.models;
 }
 const wait = ms => new Promise(r => setTimeout(r, ms));
-let noThinkingCfg = false, busyWarned = 0;
+let busyWarned = 0;
+// La « réflexion » de l'IA rallonge beaucoup l'attente : on demande le minimum que chaque modèle accepte.
+const THINK_STEPS = { g25: [{ thinkingBudget: 0 }, null], g3: [{ thinkingLevel: 'minimal' }, { thinkingLevel: 'low' }, null] };
+const thinkFamily = m => /gemini-2\.5/.test(m) ? 'g25' : 'g3';
 // Un seul appel à un modèle. Renvoie le JSON, ou lance une erreur avec .status.
-async function callModel(model, { system, contents, schema, temperature }) {
+async function callModel(model, { system, contents, schema, temperature, onText }) {
   const gen = { responseMimeType: 'application/json', responseSchema: schema, temperature };
-  // Réponses plus rapides : on coupe la « réflexion » longue quand le modèle le permet.
-  if (!noThinkingCfg) {
-    if (/gemini-2\.5/.test(model)) gen.thinkingConfig = { thinkingBudget: 0 };
-    else if (/gemini-[3-9]/.test(model)) gen.thinkingConfig = { thinkingLevel: 'low' };
-  }
+  S.settings.think ??= {};
+  const steps = THINK_STEPS[thinkFamily(model)], step = S.settings.think[model] || 0;
+  if (steps[step]) gen.thinkingConfig = steps[step];
   const body = { contents, generationConfig: gen };
   if (system) body.systemInstruction = { parts: [{ text: system }] };
   let r;
   try {
-    r = await fetch(`${API}/models/${model}:generateContent`, { method: 'POST', headers: { 'Content-Type': 'application/json', 'x-goog-api-key': S.settings.key }, body: JSON.stringify(body) });
+    // En flux (stream) quand on veut afficher la réponse pendant qu'elle s'écrit.
+    const url = onText ? `${API}/models/${model}:streamGenerateContent?alt=sse` : `${API}/models/${model}:generateContent`;
+    r = await fetch(url, { method: 'POST', headers: { 'Content-Type': 'application/json', 'x-goog-api-key': S.settings.key }, body: JSON.stringify(body) });
   } catch { throw Object.assign(new Error('Pas de connexion internet.'), { status: 0 }); }
   if (!r.ok) {
     const txt = await r.text();
-    if (r.status === 400 && /thinking/i.test(txt) && !noThinkingCfg) { noThinkingCfg = true; return callModel(model, { system, contents, schema, temperature }); }
+    if (r.status === 400 && /thinking/i.test(txt) && step < steps.length - 1) { S.settings.think[model] = step + 1; save(); return callModel(model, { system, contents, schema, temperature, onText }); }
     throw Object.assign(new Error(txt), { status: r.status, txt });
   }
-  const j = await r.json();
-  const text = (j.candidates?.[0]?.content?.parts || []).map(p => p.text || '').join('');
+  let text = '';
+  const partsText = j => (j.candidates?.[0]?.content?.parts || []).filter(p => !p.thought).map(p => p.text || '').join('');
+  if (onText && r.body) {
+    const reader = r.body.getReader(), dec = new TextDecoder();
+    let buf = '';
+    for (;;) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      buf += dec.decode(value, { stream: true });
+      const events = buf.split(/\r?\n\r?\n/); buf = events.pop();
+      for (const ev of events) for (const line of ev.split(/\r?\n/)) {
+        if (!line.startsWith('data:')) continue;
+        try { text += partsText(JSON.parse(line.slice(5))); onText(text); } catch { /* morceau incomplet */ }
+      }
+    }
+  } else text = partsText(await r.json());
   try { return JSON.parse(text); } catch { throw Object.assign(new Error('Réponse illisible de l\'IA. Réessaie.'), { status: 'json' }); }
 }
 async function gemini(req) {
@@ -449,19 +466,43 @@ const TURN_SCHEMA = obj({
   new_words: { type: T.A, items: obj({ en: str('English word or expression'), fr: str('French translation'), example: str('Short example sentence') }) },
   hard_words: { type: T.A, description: '0 to 2 words or expressions from YOUR reply that may be hard to understand for him at his level (not basic words)', items: obj({ en: str('Word or expression as in the reply, dictionary form'), fr: str('French translation in this context'), example: str('Short example sentence') }) },
 });
+// Ordre d'écriture : ce que tu as dit, puis la réponse (lue tout de suite), puis les corrections.
+TURN_SCHEMA.propertyOrdering = ['transcript', 'reply', 'corrections', 'better', 'reply_fr', 'new_words', 'hard_words'];
+// Lit un champ texte dès qu'il est complet dans une réponse encore en cours d'écriture.
+function partialField(txt, name) {
+  const m = txt.match(new RegExp(`"${name}"\\s*:\\s*"((?:[^"\\\\]|\\\\.)*)"`));
+  if (!m) return null;
+  try { return JSON.parse(`"${m[1]}"`); } catch { return null; }
+}
+// Affiche et lit la réponse de l'IA dès qu'elle est écrite, sans attendre les corrections.
+function streamReply(onTranscript) {
+  const st = { ai: null };
+  st.onText = txt => {
+    if (onTranscript && !st.heard) { const t = partialField(txt, 'transcript'); if (t !== null) { st.heard = true; onTranscript(t); render(); scrollEnd(); } }
+    if (st.ai) return;
+    const reply = partialField(txt, 'reply');
+    if (!reply) return;
+    st.ai = { role: 'ai', text: reply, fr: '', hard: [] };
+    chat.msgs.push(st.ai);
+    if (S.settings.autoplay) speak(reply);
+    render(); scrollEnd();
+  };
+  return st;
+}
 async function startChat(id, max = 0) {
   if (!S.settings.key) { toast('Ajoute d\'abord ta clé Gemini.'); return go('settings'); }
   chat = { id: uid(), scenario: id, msgs: [], t: now(), spoken: 0, turns: 0, errors: 0, max, busy: true };
   go('chat');
   try {
+    const st = streamReply();
     const r = await gemini({
       system: systemPrompt(),
       contents: [{ role: 'user', parts: [{ text: '(The conversation starts now. Open it with your first line. Return transcript "" and empty lists.)' }] }],
-      schema: TURN_SCHEMA, temperature: 0.9,
+      schema: TURN_SCHEMA, temperature: 0.9, onText: st.onText,
     });
-    chat.msgs.push({ role: 'ai', text: r.reply, fr: r.reply_fr, hard: r.hard_words || [] });
-    if (S.settings.autoplay) speak(r.reply);
-  } catch (e) { chat.error = e.message; }
+    if (st.ai) Object.assign(st.ai, { fr: r.reply_fr, hard: r.hard_words || [] });
+    else { chat.msgs.push({ role: 'ai', text: r.reply, fr: r.reply_fr, hard: r.hard_words || [] }); if (S.settings.autoplay) speak(r.reply); }
+  } catch (e) { if (!chat.msgs.length) chat.error = e.message; }
   chat.busy = false; render();
 }
 function history() {
@@ -478,8 +519,9 @@ async function sendTurn(input) { // input = {audio, secs} ou {text}
     : [{ text: input.text + '\n(typed message)' }];
   const contents = history(); contents.push({ role: 'user', parts });
   chat.turns++;
+  const st = streamReply(t => { if (!input.text) me.text = t || '…'; });
   try {
-    const r = await gemini({ system: systemPrompt(), contents, schema: TURN_SCHEMA });
+    const r = await gemini({ system: systemPrompt(), contents, schema: TURN_SCHEMA, onText: st.onText });
     me.pending = false;
     me.text = input.text || r.transcript || '(je n\'ai rien entendu)';
     me.fixes = (r.corrections || []).filter(c => c.wrong && c.right && c.wrong.trim().toLowerCase() !== c.right.trim().toLowerCase());
@@ -494,12 +536,17 @@ async function sendTurn(input) { // input = {audio, secs} ou {text}
     });
     (r.new_words || []).slice(0, 2).forEach(w => { if (w.en && w.fr && addCard({ kind: 'word', en: w.en, fr: w.fr, ex: w.example })) added++; });
     if (added) { save(); toast(`+${added} carte${added > 1 ? 's' : ''} à réviser`); }
-    chat.msgs.push({ role: 'ai', text: r.reply, fr: r.reply_fr, hard: r.hard_words || [] });
-    if (S.settings.autoplay) speak(r.reply);
+    if (st.ai) Object.assign(st.ai, { fr: r.reply_fr, hard: r.hard_words || [] });
+    else { chat.msgs.push({ role: 'ai', text: r.reply, fr: r.reply_fr, hard: r.hard_words || [] }); if (S.settings.autoplay) speak(r.reply); }
     if (chat.max && chat.turns >= chat.max) chat.done = true;
   } catch (e) {
-    chat.msgs = chat.msgs.filter(m => m !== me); chat.turns--;
-    chat.error = e.message;
+    if (st.ai) { // la réponse est déjà là : on garde la conversation, seules les corrections manquent
+      me.pending = false; if (!me.text || me.text === '…') me.text = '(message envoyé)';
+      chat.spoken += input.secs || 0;
+    } else {
+      chat.msgs = chat.msgs.filter(m => m !== me); chat.turns--;
+      chat.error = e.message;
+    }
   }
   chat.busy = false; render(); scrollEnd();
 }
