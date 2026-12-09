@@ -216,8 +216,9 @@ function grade(card, g) { // 0 oublié, 1 difficile, 2 bien, 3 facile
   save();
 }
 function addCard(c) {
-  const k = (c.kind === 'fix' ? c.wrong + '→' + c.right : c.en).trim().toLowerCase();
-  if (S.cards.some(x => (x.kind === 'fix' ? x.wrong + '→' + x.right : x.en).trim().toLowerCase() === k)) return false;
+  const key = x => (x.kind === 'fix' ? 'fix:' + x.wrong + '→' + x.right : (x.kind || 'word') + ':' + x.en).trim().toLowerCase();
+  const k = key(c);
+  if (S.cards.some(x => key(x) === k)) return false;
   S.cards.push({ id: uid(), reps: 0, interval: 0, ease: 2.5, due: 0, lapses: 0, src: 'conv', created: now(), ...c });
   return true;
 }
@@ -236,6 +237,7 @@ const LEVEL_DESC = [
   'C1+: fully native-like English with slang, humour, subtle nuances and cultural references',
 ];
 S.lvl = Object.assign({ conv: 1, vocab: 1, gram: 1, dict: 1, pron: 1 }, S.lvl);
+if (typeof S.pool.dict?.items?.[0] === 'string') delete S.pool.dict; // ancienne version, sans traduction
 const lv = k => S.lvl[k];
 const lvName = k => LEVELS[lv(k)];
 function shiftLevel(k, d) {
@@ -281,7 +283,8 @@ async function ensureVocab(force) {
 // Phrases de dictée et de prononciation : celles de départ jusqu'à B1+, puis générées par l'IA.
 const poolBusy = {};
 function nextItem(k) {
-  const builtin = k === 'dict' ? { s: DICTATION[S.dictIdx % DICTATION.length] } : { ...PRONUNCIATION[S.pronIdx % PRONUNCIATION.length] };
+  const d = DICTATION[S.dictIdx % DICTATION.length];
+  const builtin = k === 'dict' ? { s: d[0], fr: d[1] } : { ...PRONUNCIATION[S.pronIdx % PRONUNCIATION.length] };
   if (lv(k) < 2 || !S.settings.key || poolBusy[k] === 'fail') return builtin;
   const p = S.pool[k];
   if (p && p.lvl === lv(k) && p.items.length) {
@@ -301,9 +304,9 @@ async function fillPool(k, rerender) {
       const r = await gemini({
         system: 'You write sentences for an English listening (dictation) exercise.',
         contents: [{ role: 'user', parts: [{ text: `Write 10 varied English sentences, level ${name} (${desc}). Topics: talking with clients, sport, health, mental health, everyday life, travel. ${level >= 3 ? 'Use contractions, idioms and natural spoken phrasing; 15 to 25 words.' : '12 to 18 words.'} Avoid proper names that are hard to spell.` }] }],
-        schema: obj({ sentences: { type: T.A, items: { type: T.S } } }), temperature: 1,
+        schema: obj({ sentences: { type: T.A, items: obj({ s: str('English sentence'), fr: str('Natural French translation') }) } }), temperature: 1,
       });
-      const items = (r.sentences || []).filter(Boolean);
+      const items = (r.sentences || []).filter(x => x.s);
       if (!items.length) throw new Error();
       S.pool.dict = { lvl: level, items: [...(S.pool.dict?.lvl === level ? S.pool.dict.items : []), ...items] };
     } else {
@@ -330,6 +333,7 @@ const TABS = [['home', '🏠', 'Accueil'], ['talk', '💬', 'Parler'], ['learn',
 function go(name, params = {}) {
   if (recorder) stopRec();
   speechSynthesis?.cancel();
+  sheet = null;
   V = { name, ...params }; render(); window.scrollTo(0, 0);
 }
 function render() {
@@ -375,6 +379,7 @@ function startExpress() { express = true; reviewQueue = null; go('review', { exp
 VIEWS.talk = () => `
   <h1>Parler</h1>
   <p class="sub">Choisis un sujet. Tu parles, l'IA répond à voix haute et note tes fautes sans couper la discussion.</p>
+  <div class="card small" style="background:var(--soft);border:0">💡 Touche un mot de l'IA pour le traduire. Le bouton FR traduit toute la phrase et ajoute ses mots difficiles à tes cartes.</div>
   ${SCENARIOS.map(s => `<button class="card tap" onclick="startChat('${s.id}')"><div class="row"><div class="icon">${s.icon}</div><div class="grow"><h3>${esc(s.title)}</h3><div class="mut">${esc(s.fr)}</div></div></div></button>`).join('')}
   <p class="mut small">🔒 Ne donne pas de vrais noms de clients ni d'infos privées : ce que tu dis est envoyé à Google (Gemini).</p>`;
 
@@ -411,6 +416,7 @@ const TURN_SCHEMA = obj({
   reply: str('Your spoken reply in English'),
   reply_fr: str('French translation of reply'),
   new_words: { type: T.A, items: obj({ en: str('English word or expression'), fr: str('French translation'), example: str('Short example sentence') }) },
+  hard_words: { type: T.A, description: '0 to 2 words or expressions from YOUR reply that may be hard to understand for him at his level (not basic words)', items: obj({ en: str('Word or expression as in the reply, dictionary form'), fr: str('French translation in this context'), example: str('Short example sentence') }) },
 });
 async function startChat(id, max = 0) {
   if (!S.settings.key) { toast('Ajoute d\'abord ta clé Gemini.'); return go('settings'); }
@@ -422,7 +428,7 @@ async function startChat(id, max = 0) {
       contents: [{ role: 'user', parts: [{ text: '(The conversation starts now. Open it with your first line. Return transcript "" and empty lists.)' }] }],
       schema: TURN_SCHEMA, temperature: 0.9,
     });
-    chat.msgs.push({ role: 'ai', text: r.reply, fr: r.reply_fr });
+    chat.msgs.push({ role: 'ai', text: r.reply, fr: r.reply_fr, hard: r.hard_words || [] });
     if (S.settings.autoplay) speak(r.reply);
   } catch (e) { chat.error = e.message; }
   chat.busy = false; render();
@@ -457,7 +463,7 @@ async function sendTurn(input) { // input = {audio, secs} ou {text}
     });
     (r.new_words || []).slice(0, 2).forEach(w => { if (w.en && w.fr && addCard({ kind: 'word', en: w.en, fr: w.fr, ex: w.example })) added++; });
     if (added) { save(); toast(`+${added} carte${added > 1 ? 's' : ''} à réviser`); }
-    chat.msgs.push({ role: 'ai', text: r.reply, fr: r.reply_fr });
+    chat.msgs.push({ role: 'ai', text: r.reply, fr: r.reply_fr, hard: r.hard_words || [] });
     if (S.settings.autoplay) speak(r.reply);
     if (chat.max && chat.turns >= chat.max) chat.done = true;
   } catch (e) {
@@ -487,7 +493,7 @@ function sendTyped(e) {
 VIEWS.chat = () => {
   const sc = SCENARIOS.find(s => s.id === chat.scenario);
   const msgs = chat.msgs.map((m, i) => m.role === 'ai'
-    ? `<div class="msg">${esc(m.text)}${m.showFr ? `<div class="fr">${esc(m.fr)}</div>` : ''}<div class="acts"><button onclick="speak(chat.msgs[${i}].text)">🔊</button><button onclick="speak(chat.msgs[${i}].text,0.75)">🐢</button><button onclick="chat.msgs[${i}].showFr=!chat.msgs[${i}].showFr;render()">FR</button></div></div>`
+    ? `<div class="msg">${tapWords(m.text, i)}${m.showFr ? `<div class="fr">${esc(m.fr)}</div>` : ''}<div class="acts"><button onclick="speak(chat.msgs[${i}].text)">🔊</button><button onclick="speak(chat.msgs[${i}].text,0.75)">🐢</button><button onclick="toggleFr(${i})">FR</button></div></div>`
     : `<div class="msg me">${m.pending ? `<span class="dots">${esc(m.text) || 'J\'écoute ce que tu as dit'}</span>` : esc(m.text)}</div>
        ${(m.fixes || []).map(f => `<div class="fix"><s>${esc(f.wrong)}</s> → <b>${esc(f.right)}</b><div class="mut small">${esc(f.why)}</div></div>`).join('')}
        ${m.better ? `<div class="fix" style="border-left-color:var(--acc)"><span class="mut small">Plus naturel :</span> ${esc(m.better)} <button class="ghost" onclick="speak(chat.msgs[${i}].better)">🔊</button></div>` : ''}`).join('');
@@ -497,12 +503,63 @@ VIEWS.chat = () => {
   <div class="chat">${msgs}
     ${chat.error ? `<div class="card err"><p>${esc(chat.error)}</p>${chat.last ? '<button class="wide" onclick="sendTurn(chat.last)">Réessayer</button>' : chat.msgs.length ? '' : `<button class="wide" onclick="startChat('${chat.scenario}',${chat.max})">Réessayer</button>`}</div>` : ''}
   </div>
+  ${wordSheet()}
   <div class="dock"><div class="status">${status}</div>
     ${chat.done ? `<div class="in"><button class="primary big wide" onclick="endChat()">Voir mon bilan</button></div>`
     : chat.typing ? `<form class="in" onsubmit="sendTyped(event)"><input id="typed" placeholder="Écris en anglais…" autocomplete="off"><button class="primary">↑</button><button type="button" onclick="chat.typing=false;render()">🎙️</button></form>`
     : `<div class="in"><button style="width:44px;padding:0" onclick="chat.typing=true;render();$('#typed').focus()" title="Écrire">⌨️</button><button class="mic ${chat.rec ? 'rec' : ''}" onclick="micTap()" ${chat.busy ? 'disabled' : ''}>${chat.rec ? '■' : '🎙️'}</button><div style="width:44px"></div></div>`}
   </div>`;
 };
+// Chaque mot de l'IA se touche pour voir sa traduction.
+function tapWords(text, i) {
+  return text.split(/(\s+)/).map((t, j) => /[a-z]/i.test(t) ? `<span class="w" onclick="wordTap(${i},${j})">${esc(t)}</span>` : esc(t)).join('');
+}
+let sheet = null; const wordCache = {};
+async function wordTap(i, j) {
+  const ctx = chat.msgs[i].text, word = ctx.split(/(\s+)/)[j].replace(/^[^a-z']+|[^a-z']+$/gi, '');
+  if (!word) return;
+  speak(word);
+  const ck = word.toLowerCase() + '|' + ctx;
+  sheet = { word, res: wordCache[ck], loading: !wordCache[ck] }; render();
+  if (wordCache[ck]) return;
+  try {
+    const r = await gemini({
+      system: 'You are a bilingual English-French dictionary for a French learner.',
+      contents: [{ role: 'user', parts: [{ text: `Sentence: "${ctx}"\nWord: "${word}"\nGive the meaning of this word in this sentence. If it is part of an expression or phrasal verb in the sentence, give the whole expression.` }] }],
+      schema: obj({ en: str('The word, or the whole expression it belongs to, in dictionary form'), fr: str('French translation in this context'), example: str('Another short example sentence'), note: str('Very short usage note in French, or ""') }),
+      temperature: 0.2,
+    });
+    wordCache[ck] = r;
+    if (sheet?.word === word) { sheet.res = r; sheet.loading = false; render(); }
+  } catch (e) { if (sheet?.word === word) { sheet.error = e.message; sheet.loading = false; render(); } }
+}
+function wordSheet() {
+  if (!sheet) return '';
+  const r = sheet.res;
+  return `<div class="sheet-bg" onclick="sheet=null;render()"></div><div class="sheet">
+    <div class="row"><h3 class="grow">${esc(r?.en || sheet.word)}</h3><button class="ghost" onclick="speak(${esc(JSON.stringify(r?.en || sheet.word))})">🔊</button><button class="ghost" onclick="sheet=null;render()">✕</button></div>
+    ${sheet.loading ? '<p class="dots mut">Traduction</p>' : sheet.error ? `<p class="mut">${esc(sheet.error)}</p>` : `
+    <p style="font-size:19px;font-weight:650;color:var(--acc)">${esc(r.fr)}</p>
+    ${r.note ? `<p class="mut small">${esc(r.note)}</p>` : ''}<p class="mut">${esc(r.example)}</p>
+    ${sheet.added ? '<p class="mut">✅ Ajouté à tes cartes</p>' : `<button class="primary wide" onclick="addFromSheet()">➕ À apprendre</button>`}`}
+  </div>`;
+}
+function addFromSheet() {
+  const r = sheet.res;
+  if (addCard({ kind: 'word', en: r.en, fr: r.fr, ex: r.example })) { save(); toast('Ajouté à tes cartes'); } else toast('Déjà dans tes cartes');
+  sheet.added = true; render();
+}
+// Le bouton FR = « je n'ai pas compris » : les mots difficiles de la phrase vont dans tes cartes.
+function toggleFr(i) {
+  const m = chat.msgs[i];
+  m.showFr = !m.showFr;
+  if (m.showFr && !m.hardAdded) {
+    m.hardAdded = true;
+    const n = (m.hard || []).filter(w => w.en && w.fr && addCard({ kind: 'word', en: w.en, fr: w.fr, ex: w.example })).length;
+    if (n) { save(); toast(`+${n} mot${n > 1 ? 's' : ''} de cette phrase dans tes cartes`); }
+  }
+  render();
+}
 VIEWS.chatAfter = () => { if (chat?.typing) $('#typed')?.focus(); };
 
 async function endChat() {
@@ -589,19 +646,29 @@ VIEWS.review = () => {
     if (V.express) return `<h1>Cartes faites ✅</h1><p class="sub">${n} carte${n > 1 ? 's' : ''} révisée${n > 1 ? 's' : ''}. Place à une mini-conversation de 3 échanges.</p><button class="primary big wide" onclick="startChat('surprise',3)">Commencer à parler</button><button class="wide" onclick="express=false;go('home')">Plus tard</button>`;
     return `<h1>C'est tout pour maintenant ✅</h1><p class="sub">${n ? `${n} carte${n > 1 ? 's' : ''} révisée${n > 1 ? 's' : ''}. ` : ''}Les cartes reviennent au bon moment pour que tu les retiennes.</p><button class="primary wide" onclick="go('talk')">Aller parler</button><button class="wide" onclick="go('learn')">Retour</button>`;
   }
+  const say = t => esc(JSON.stringify(t));
   const front = c.kind === 'fix'
     ? `<div class="mut small">Corrige cette phrase</div><div class="q">${esc(c.wrong)}</div>`
+    : c.kind === 'listen'
+    ? `<div class="mut small">🎧 Écoute : qu'est-ce qui est dit, et ça veut dire quoi ?</div><div><button class="primary big" onclick="speak(${say(c.en)})">🔊 Écouter</button> <button class="big" onclick="speak(${say(c.en)},0.65)">🐢</button></div>`
+    : c.kind === 'say'
+    ? `<div class="mut small">🗣️ Dis ce mot à voix haute</div><div class="q">${esc(c.en)}</div>${c.tip ? `<p class="mut small">${esc(c.tip)}</p>` : ''}`
     : `<div class="mut small">Comment dit-on en anglais ?</div><div class="q">${esc(c.fr)}</div>`;
   const backTxt = c.kind === 'fix' ? c.right : c.en;
-  const back = `<div class="a">${esc(backTxt)}</div>${c.kind === 'fix' ? `<p class="mut">${esc(c.why || '')}</p>` : c.ex ? `<p class="mut">${esc(c.ex)}</p>` : ''}
-    <div><button class="ghost" onclick="speak(${esc(JSON.stringify(c.kind === 'fix' ? c.right : (c.ex || c.en)))})">🔊 Écouter</button></div>`;
+  const back = c.kind === 'listen'
+    ? `<div class="a" style="font-size:19px">${esc(c.en)}</div><p class="mut">🇫🇷 ${esc(c.fr || '')}</p>`
+    : c.kind === 'say'
+    ? `<p class="mut" style="margin-top:14px">Écoute le modèle et compare :</p><div><button class="ghost" onclick="speak(${say(c.en)})">🔊 Normal</button> <button class="ghost" onclick="speak(${say(c.en)},0.6)">🐢 Lent</button></div>`
+    : `<div class="a">${esc(backTxt)}</div>${c.kind === 'fix' ? `<p class="mut">${esc(c.why || '')}</p>` : c.ex ? `<p class="mut">${esc(c.ex)}</p>` : ''}
+    <div><button class="ghost" onclick="speak(${say(c.kind === 'fix' ? c.right : (c.ex || c.en))})">🔊 Écouter</button></div>`;
   return `
   <div class="row"><button class="back" onclick="reviewQueue=null;express=false;go('${V.express ? 'home' : 'learn'}')">‹ Arrêter</button><div class="grow"></div><span class="mut small">${reviewIdx + 1} / ${reviewQueue.length}</span></div>
   <div class="progress"><i style="width:${reviewIdx / reviewQueue.length * 100}%"></i></div>
   <div class="card flash">${front}${reviewShown ? back : ''}${c.reps === 0 && !reviewShown ? '<div style="margin-top:10px"><span class="badge">Nouvelle</span></div>' : ''}</div>
   ${reviewShown ? `<p class="mut small" style="text-align:center">Tu l'avais trouvée ?</p><div class="grades">
     <button onclick="rate(0)">😵<br>Oublié</button><button onclick="rate(1)">😬<br>Difficile</button><button onclick="rate(2)">🙂<br>Bien</button><button onclick="rate(3)">😎<br>Facile</button></div>`
-    : `<button class="primary big wide" onclick="reviewShown=true;render();speak(${esc(JSON.stringify(backTxt))})">Voir la réponse</button><p class="mut small" style="text-align:center">Dis la réponse à voix haute avant de la voir.</p>`}`;
+    : `<button class="primary big wide" onclick="reviewShown=true;render();${c.kind === 'listen' ? '' : `speak(${say(backTxt)})`}">Voir la réponse</button><p class="mut small" style="text-align:center">${c.kind === 'listen' ? 'Essaie de comprendre avant de regarder.' : 'Dis la réponse à voix haute avant de la voir.'}</p>`}`;
+}; VIEWS.reviewAfter = () => { const c = reviewQueue?.[reviewIdx]; if (c?.kind === 'listen' && !reviewShown) speak(c.en);
 };
 function rate(g) {
   const c = reviewQueue[reviewIdx]; grade(c, g); reviewDone++;
@@ -623,7 +690,7 @@ VIEWS.cards = () => {
   </details>
   <input placeholder="Chercher…" value="${esc(V.q || '')}" oninput="V.q=this.value;clearTimeout(window._sq);window._sq=setTimeout(()=>{render();const i=$('main input[placeholder]');i.focus();i.setSelectionRange(i.value.length,i.value.length)},250)">
   <p class="mut small">${S.cards.length} cartes · ${S.cards.filter(c => c.interval >= 21).length} maîtrisées</p>
-  ${list.map(c => `<div class="card"><div class="row"><div class="grow">${c.kind === 'fix' ? `<s class="mut">${esc(c.wrong)}</s> → <b>${esc(c.right)}</b>` : `<b>${esc(c.en)}</b> <span class="mut">· ${esc(c.fr)}</span>`}<div class="mut small">${st(c)}${c.src === 'conv' ? ' · vue en conversation' : ''}</div></div><button class="ghost" onclick="delCard('${c.id}')" title="Supprimer">✕</button></div></div>`).join('')}`;
+  ${list.map(c => `<div class="card"><div class="row"><div class="grow">${c.kind === 'fix' ? `<s class="mut">${esc(c.wrong)}</s> → <b>${esc(c.right)}</b>` : c.kind === 'listen' ? `🎧 ${esc(c.en)}` : c.kind === 'say' ? `🗣️ <b>${esc(c.en)}</b> <span class="mut">· à prononcer</span>` : `<b>${esc(c.en)}</b> <span class="mut">· ${esc(c.fr)}</span>`}<div class="mut small">${st(c)}${c.src === 'conv' ? ' · vue en conversation' : ''}</div></div><button class="ghost" onclick="delCard('${c.id}')" title="Supprimer">✕</button></div></div>`).join('')}`;
 };
 function addManual(e) {
   e.preventDefault();
@@ -704,7 +771,7 @@ VIEWS.dict = () => {
   if (dict.loading) return head + `<div class="card"><p class="dots">Je prépare des phrases de niveau ${lvName('dict')}</p></div>`;
   return head + `
   <div class="card" style="text-align:center"><button class="primary big" onclick="dict.plays++;speak(dict.s,dictRate())">🔊 Écouter</button> <button class="big" onclick="dict.plays++;speak(dict.s,0.65)">🐢 Lentement</button></div>
-  ${dict.res ? `<div class="card"><div class="score">${dict.res.score}%</div><p style="font-size:18px">${dict.res.out.map(x => `<span class="${x.ok ? 'w-ok' : 'w-bad'}">${esc(x.w)}</span>`).join(' ')}</p><p class="mut small">Phrase exacte : ${esc(dict.s)}</p><p class="mut small">En vert les mots trouvés, en rouge ceux qui manquent ou sont faux.</p></div>
+  ${dict.res ? `<div class="card"><div class="score">${dict.res.score}%</div><p style="font-size:18px">${dict.res.out.map(x => `<span class="${x.ok ? 'w-ok' : 'w-bad'}">${esc(x.w)}</span>`).join(' ')}</p><p class="mut small">Phrase exacte : ${esc(dict.s)}</p>${dict.fr ? (dict.showFr ? `<p>🇫🇷 ${esc(dict.fr)}</p>` : `<button class="ghost" onclick="dict.showFr=true;render()">🇫🇷 Voir en français</button>`) : ''}${dict.card ? '<p class="mut small">🃏 Phrase ajoutée à tes cartes d\'écoute.</p>' : ''}<p class="mut small">En vert les mots trouvés, en rouge ceux qui manquent ou sont faux.</p></div>
   <button class="primary wide big" onclick="if(!dict.ai)S.dictIdx++;save();dict=null;render()">Phrase suivante</button>`
   : `<form onsubmit="checkDict(event)"><textarea id="dtxt" rows="3" placeholder="Écris la phrase en anglais…" autocapitalize="off" autocorrect="off" spellcheck="false"></textarea><button class="primary wide big">Vérifier</button></form>`}
   <p class="mut small" style="text-align:center">${dict.ai ? 'Phrase créée par l\'IA pour ton niveau' : `Phrase ${S.dictIdx % DICTATION.length + 1} sur ${DICTATION.length}`}</p>`;
@@ -715,6 +782,7 @@ function checkDict(e) {
   dict.res = diffWords(dict.s, v);
   S.sessions.push({ t: now(), type: 'dict', score: dict.res.score }); save();
   track('dict', dict.res.score / 100, 5, 0.9, 0.55);
+  if (dict.res.score < 80 && addCard({ kind: 'listen', en: dict.s, fr: dict.fr })) { dict.card = true; save(); }
   render();
 }
 // La voix de la dictée accélère un peu avec le niveau.
@@ -765,6 +833,9 @@ async function pronTap() {
     pron.res = r;
     S.sessions.push({ t: now(), type: 'pron', score: r.score, spoken: Math.round(a.secs) }); save();
     if (!pron.tracked) { pron.tracked = true; track('pron', r.score / 100, 4, 0.85, 0.5); } // seulement le 1er essai de chaque phrase
+    const bad = (r.words || []).filter(w => !w.ok && w.word).slice(0, 3);
+    const n = bad.filter(w => addCard({ kind: 'say', en: w.word.replace(/^[^a-z']+|[^a-z']+$/gi, ''), tip: w.tip })).length;
+    if (n) { save(); toast(`+${n} mot${n > 1 ? 's' : ''} à prononcer dans tes cartes`); }
   } catch (e) { pron.error = e.message; }
   pron.busy = false; render();
 }

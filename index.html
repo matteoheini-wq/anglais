@@ -72,6 +72,9 @@ nav button.on{color:var(--acc);font-weight:650}
 .w-ok{color:var(--ok);font-weight:600}.w-bad{color:var(--bad);font-weight:600;text-decoration:underline}.w-miss{color:var(--bad);opacity:.7}
 .score{font-size:46px;font-weight:800;text-align:center}
 svg text{fill:var(--mut);font-size:11px}
+.w{cursor:pointer;border-radius:4px}.w:active{background:var(--soft)}
+.sheet-bg{position:fixed;inset:0;background:rgba(0,0,0,.35);z-index:15}
+.sheet{position:fixed;left:0;right:0;bottom:0;z-index:16;background:var(--card);border-radius:20px 20px 0 0;padding:18px 18px calc(20px + env(safe-area-inset-bottom));max-width:600px;margin:auto;box-shadow:0 -8px 30px rgba(0,0,0,.25)}
 .toast{position:fixed;left:50%;top:calc(14px + env(safe-area-inset-top));transform:translateX(-50%);background:var(--txt);color:var(--bg);padding:10px 16px;border-radius:12px;font-size:14px;z-index:20;max-width:90%}
 .err{border-color:var(--bad)}
 details summary{cursor:pointer;color:var(--acc)}
