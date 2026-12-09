@@ -66,6 +66,8 @@ function utter(text, rate, withVoice) {
 function speak(text, rate) {
   const synth = window.speechSynthesis;
   if (!synth || !text) { if (!synth) toast('La lecture vocale n\'est pas disponible sur ce navigateur.'); return; }
+  // iPhone en mode silencieux = voix coupée, sans aucune erreur visible : on le rappelle une fois.
+  if (!S.settings.soundTip) { S.settings.soundTip = true; save(); toast('🔔 Pas de son ? Enlève le mode silencieux de l\'iPhone.', 5000); }
   const busy = synth.speaking || synth.pending;
   if (busy) synth.cancel();
   synth.resume?.();
