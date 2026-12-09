@@ -50,14 +50,37 @@ function pickVoice() {
     || list.find(v => /samantha|daniel|ava|serena|alex/i.test(v.name))
     || list[0];
 }
-function speak(text, rate) {
-  if (!('speechSynthesis' in window) || !text) return;
-  speechSynthesis.cancel();
+// Sur iPhone, la lecture vocale échoue parfois en silence : juste après un « cancel »,
+// avec certaines voix, ou après l'utilisation du micro. On contourne chacun de ces cas.
+let lastUtter = null, voiceWarned = false;
+function utter(text, rate, withVoice) {
   const u = new SpeechSynthesisUtterance(text);
   u.lang = S.settings.accent;
-  const v = pickVoice(); if (v) u.voice = v;
+  if (withVoice) { const v = pickVoice(); if (v) u.voice = v; }
   u.rate = rate || S.settings.rate;
-  speechSynthesis.speak(u);
+  return u;
+}
+function speak(text, rate) {
+  const synth = window.speechSynthesis;
+  if (!synth || !text) { if (!synth) toast('La lecture vocale n\'est pas disponible sur ce navigateur.'); return; }
+  const busy = synth.speaking || synth.pending;
+  if (busy) synth.cancel();
+  synth.resume?.();
+  const go = (withVoice, isRetry) => {
+    const u = utter(text, rate, withVoice);
+    let started = false;
+    u.onstart = () => { started = true; };
+    lastUtter = u; // garde une référence, sinon Safari peut l'oublier en route
+    synth.speak(u);
+    setTimeout(() => {
+      if (started || lastUtter !== u) return;
+      synth.cancel();
+      if (!isRetry) return go(false, true); // 2e essai avec la voix par défaut
+      if (!voiceWarned) { voiceWarned = true; toast('Pas de son ? Vérifie que l\'iPhone n\'est pas en mode silencieux et monte le volume.', 5000); }
+    }, 1500);
+  };
+  // Après un « cancel », Safari ignore souvent la phrase suivante : on attend un instant.
+  if (busy) setTimeout(() => go(true, false), 150); else go(true, false);
 }
 
 // ============ Micro → fichier WAV ============
