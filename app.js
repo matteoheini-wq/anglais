@@ -15,6 +15,9 @@ function fresh() {
     grammar: {},    // id -> {best, t}
     introduced: {}, // jour -> nb de nouvelles cartes vues
     dictIdx: 0, pronIdx: 0,
+    lvl: { conv: 1, vocab: 1, gram: 1, dict: 1, pron: 1 }, // niveau de difficulté par partie
+    hist: {},       // derniers résultats par partie
+    pool: {},       // phrases générées par l'IA, par partie
   };
 }
 let S;
@@ -193,7 +196,8 @@ function dueCards() {
   const due = S.cards.filter(c => c.reps > 0 && c.due <= t).sort((a, b) => a.due - b.due);
   const left = Math.max(0, NEW_PER_DAY - (S.introduced[dayKey(t)] || 0));
   // Les cartes nées de tes conversations passent avant celles de départ.
-  const fresh = S.cards.filter(c => c.reps === 0).sort((a, b) => (a.src === 'seed') - (b.src === 'seed') || (a.order ?? 0) - (b.order ?? 0)).slice(0, left);
+  const rank = c => ({ conv: 0, ai: 1 }[c.src] ?? 2);
+  const fresh = S.cards.filter(c => c.reps === 0).sort((a, b) => rank(a) - rank(b) || (a.order ?? 0) - (b.order ?? 0)).slice(0, left);
   return [...due, ...fresh];
 }
 function grade(card, g) { // 0 oublié, 1 difficile, 2 bien, 3 facile
@@ -214,6 +218,108 @@ function addCard(c) {
   if (S.cards.some(x => (x.kind === 'fix' ? x.wrong + '→' + x.right : x.en).trim().toLowerCase() === k)) return false;
   S.cards.push({ id: uid(), reps: 0, interval: 0, ease: 2.5, due: 0, lapses: 0, src: 'conv', created: now(), ...c });
   return true;
+}
+
+
+// ============ Difficulté qui s'adapte ============
+// Chaque partie a son niveau. Il monte quand tu réussis souvent, il baisse quand c'est trop dur.
+const LEVELS = ['B1', 'B1+', 'B2', 'B2+', 'C1', 'C1+'];
+const SKILLS = { conv: 'Conversation', vocab: 'Vocabulaire', gram: 'Grammaire', dict: 'Dictée', pron: 'Prononciation' };
+const LEVEL_DESC = [
+  'B1: simple everyday words, short and clear sentences, no idioms',
+  'B1+: everyday English with a few very common phrasal verbs, short sentences',
+  'B2: natural everyday and business English, common idioms and phrasal verbs, normal sentence length',
+  'B2+: rich and natural English, idioms, nuanced opinions, natural fast phrasing',
+  'C1: sophisticated idiomatic English as natives use among themselves, complex structures, abstract topics',
+  'C1+: fully native-like English with slang, humour, subtle nuances and cultural references',
+];
+S.lvl = Object.assign({ conv: 1, vocab: 1, gram: 1, dict: 1, pron: 1 }, S.lvl);
+const lv = k => S.lvl[k];
+const lvName = k => LEVELS[lv(k)];
+function shiftLevel(k, d) {
+  S.hist[k] = []; // on repart sur une nouvelle série de résultats
+  const after = Math.max(0, Math.min(LEVELS.length - 1, lv(k) + d));
+  if (after === lv(k)) { save(); return; }
+  S.lvl[k] = after; save();
+  toast(d > 0 ? `📈 ${SKILLS[k]} : tu passes au niveau ${LEVELS[after]} !` : `${SKILLS[k]} : retour au niveau ${LEVELS[after]} pour consolider`, 4000);
+  if (k === 'vocab' && d > 0) ensureVocab(true);
+}
+// value : 0 = trop dur … 1 = trop facile. On décide après n résultats.
+function track(k, value, n, up, down) {
+  const h = S.hist[k] = [...(S.hist[k] || []), value].slice(-n);
+  save();
+  if (h.length < n) return 0;
+  const avg = h.reduce((a, b) => a + b, 0) / n;
+  const d = avg >= up ? 1 : avg <= down ? -1 : 0;
+  if (d) shiftLevel(k, d);
+  return d;
+}
+
+// Nouveaux mots au bon niveau, quand il n'en reste plus beaucoup à découvrir.
+let vocabBusy = false;
+async function ensureVocab(force) {
+  if (!S.settings.key || vocabBusy) return;
+  if (!force && S.cards.filter(c => c.reps === 0).length >= 8) return;
+  vocabBusy = true;
+  try {
+    const known = S.cards.filter(c => c.en).map(c => c.en).slice(-200).join(', ');
+    const r = await gemini({
+      system: 'You choose English vocabulary for a French speaker. French translations must be natural.',
+      contents: [{ role: 'user', parts: [{ text: `Give 15 English words or expressions to learn, level ${lvName('vocab')} (${LEVEL_DESC[lv('vocab')]}). Mix: business and selling to clients (web design for restaurants and shops), sport and training, health and mental health, everyday conversation (phrasal verbs, idioms). Not already known: ${known}.` }] }],
+      schema: obj({ words: { type: T.A, items: obj({ fr: str('French translation'), en: str('English word or expression'), example: str('Short natural example sentence') }) } }),
+      temperature: 0.9,
+    });
+    let n = 0;
+    (r.words || []).forEach(w => { if (w.en && w.fr && addCard({ kind: 'word', fr: w.fr, en: w.en, ex: w.example, src: 'ai', level: lvName('vocab') })) n++; });
+    if (n) { save(); if (force) toast(`+${n} nouveaux mots niveau ${lvName('vocab')}`); }
+  } catch { /* on réessaiera plus tard */ }
+  vocabBusy = false;
+}
+
+// Phrases de dictée et de prononciation : celles de départ jusqu'à B1+, puis générées par l'IA.
+const poolBusy = {};
+function nextItem(k) {
+  const builtin = k === 'dict' ? { s: DICTATION[S.dictIdx % DICTATION.length] } : { ...PRONUNCIATION[S.pronIdx % PRONUNCIATION.length] };
+  if (lv(k) < 2 || !S.settings.key || poolBusy[k] === 'fail') return builtin;
+  const p = S.pool[k];
+  if (p && p.lvl === lv(k) && p.items.length) {
+    const it = p.items.shift(); save();
+    if (p.items.length < 3) fillPool(k);
+    return { ...(typeof it === 'string' ? { s: it } : it), ai: true };
+  }
+  fillPool(k, true);
+  return { loading: true };
+}
+async function fillPool(k, rerender) {
+  if (poolBusy[k] === true) return;
+  poolBusy[k] = true;
+  const level = lv(k), name = LEVELS[level], desc = LEVEL_DESC[level];
+  try {
+    if (k === 'dict') {
+      const r = await gemini({
+        system: 'You write sentences for an English listening (dictation) exercise.',
+        contents: [{ role: 'user', parts: [{ text: `Write 10 varied English sentences, level ${name} (${desc}). Topics: talking with clients, sport, health, mental health, everyday life, travel. ${level >= 3 ? 'Use contractions, idioms and natural spoken phrasing; 15 to 25 words.' : '12 to 18 words.'} Avoid proper names that are hard to spell.` }] }],
+        schema: obj({ sentences: { type: T.A, items: { type: T.S } } }), temperature: 1,
+      });
+      const items = (r.sentences || []).filter(Boolean);
+      if (!items.length) throw new Error();
+      S.pool.dict = { lvl: level, items: [...(S.pool.dict?.lvl === level ? S.pool.dict.items : []), ...items] };
+    } else {
+      const r = await gemini({
+        system: 'You are a pronunciation coach for French speakers learning English.',
+        contents: [{ role: 'user', parts: [{ text: `Write 10 sentences to practise English pronunciation, level ${name} (${desc}). Each one targets a sound or feature that is hard for French speakers (th, h, r, short/long vowels, -ed endings, word stress, connected speech, weak forms). ${level >= 3 ? 'Make them challenging: longer, tongue-twister-like, fast connected speech.' : ''} "f" is the feature worked on, in French, 2 to 5 words.` }] }],
+        schema: obj({ items: { type: T.A, items: obj({ s: str('Sentence'), f: str('Son travaillé, en français') }) } }), temperature: 1,
+      });
+      const items = (r.items || []).filter(x => x.s);
+      if (!items.length) throw new Error();
+      S.pool.pron = { lvl: level, items: [...(S.pool.pron?.lvl === level ? S.pool.pron.items : []), ...items] };
+    }
+    save(); poolBusy[k] = false;
+  } catch (e) {
+    poolBusy[k] = 'fail'; // on reprend les phrases de départ pour cette fois
+    if (rerender) toast('Phrases de départ utilisées : ' + (e.message || 'l\'IA n\'a pas répondu.'), 4000);
+  }
+  if (rerender && V.name === k) { if (k === 'dict') dict = null; else pron = null; render(); }
 }
 
 // ============ Navigation ============
@@ -274,20 +380,20 @@ VIEWS.talk = () => `
 let chat = null;
 function systemPrompt() {
   const sc = SCENARIOS.find(s => s.id === chat.scenario);
-  return `You are a warm, natural English conversation partner for Matteo, a French speaker (level B1-B2) who wants to speak English fluently, mostly for everyday life and for his business (he builds websites for restaurants and small shops, and creates Instagram content about physical and mental health; he plays futsal and goes to the gym).
+  return `You are a warm, natural English conversation partner for Matteo, a French speaker (current level ${lvName('conv')}) who wants to speak English fluently, mostly for everyday life and for his business (he builds websites for restaurants and small shops, and creates Instagram content about physical and mental health; he plays futsal and goes to the gym).
 
 Situation: ${sc.prompt}
 
 Rules for "reply" (spoken aloud by a voice):
 - Sound like a real person, not a teacher. 1 to 3 short sentences, usually ending with a question to keep the conversation going.
-- Use natural spoken English at B2 level: common idioms and phrasal verbs are good, rare words are not.
+- Adapt your English to level ${lvName('conv')}: ${LEVEL_DESC[lv('conv')]}. Stay slightly above his level so he keeps learning, but stay understandable.${lv('conv') >= 3 ? '\n- He is doing well: ask deeper follow-up questions, challenge his opinions, and use richer vocabulary.' : ''}
 - Never mention his mistakes in "reply". Corrections go only in "corrections".
 - If he speaks French or asks how to say something, help him briefly in English, then continue.
 - No emojis, no lists, no markdown.
 ${chat.max ? `- This is a short session of ${chat.max} exchanges. On exchange ${chat.max}, wrap up warmly in one or two sentences without asking a new question.` : ''}
 
 Rules for "corrections":
-- Only real mistakes (grammar, wrong word, French-style phrasing, wrong tense). Ignore punctuation, capital letters and small hesitations: his message is spoken.
+- Only real mistakes (grammar, wrong word, French-style phrasing, wrong tense)${lv('conv') >= 3 ? ', and also phrasing that is correct but clearly unnatural for a native speaker' : ''}. Ignore punctuation, capital letters and small hesitations: his message is spoken.
 - At most 3, the most useful first. Empty list if the sentence is correct.
 - "why" is a very short explanation in French (one sentence).
 - "topic" is the grammar point concerned.
@@ -412,17 +518,24 @@ async function endChat() {
     const dialogue = chat.msgs.map(m => (m.role === 'ai' ? 'Partner: ' : 'Matteo: ') + m.text + (m.fixes?.length ? `   [mistakes: ${m.fixes.map(f => `"${f.wrong}" → "${f.right}"`).join('; ')}]` : '')).join('\n');
     const r = await gemini({
       system: 'You are an encouraging but honest English teacher. Write everything in French, tutoiement, short and concrete.',
-      contents: [{ role: 'user', parts: [{ text: `Voici une conversation d'entraînement en anglais (Matteo est francophone, niveau visé B2).\n\n${dialogue}\n\nFais le bilan.` }] }],
+      contents: [{ role: 'user', parts: [{ text: `Voici une conversation d'entraînement en anglais (Matteo est francophone ; la conversation était réglée au niveau ${lvName('conv')}).\n\n${dialogue}\n\nFais le bilan.` }] }],
       schema: obj({
         level: str('Estimated CEFR level from this conversation', { enum: ['A2', 'B1', 'B1+', 'B2', 'B2+', 'C1'] }),
         summary: str('Une ou deux phrases de bilan général'),
         strengths: { type: T.A, items: str('Un point fort précis') },
         work_on: { type: T.A, items: str('Un point précis à travailler, avec un exemple tiré de la conversation') },
         tip: str('Un conseil ou une expression à réutiliser la prochaine fois'),
+        difficulty: str('Was this conversation level too easy for him (few mistakes, at ease, could handle harder), right, or too hard (many mistakes, struggling)?', { enum: ['too_easy', 'right', 'too_hard'] }),
       }),
       temperature: 0.4,
     });
     sess.level = r.level; sess.report = r; save();
+    if (said.length >= 3 && !sess.fb) {
+      // Moyenne entre l'avis de l'IA et ton taux de fautes (0,3 faute par phrase ou moins = facile).
+      const ai = { too_easy: 1, right: 0.5, too_hard: 0 }[r.difficulty] ?? 0.5;
+      const rateErr = sess.errors / sess.turns, mine = Math.max(0, Math.min(1, (1.2 - rateErr) / 0.9));
+      sess.auto = track('conv', (ai + mine) / 2, 2, 0.75, 0.25); save(); render();
+    }
   } catch (e) { sess.reportError = e.message; }
   express = false;
   V.loading = false; if (V.name === 'summary') render();
@@ -437,10 +550,17 @@ VIEWS.summary = () => {
   <div class="card"><h3>👍 Tes points forts</h3><ul>${r.strengths.map(x => `<li>${esc(x)}</li>`).join('')}</ul></div>
   <div class="card"><h3>🎯 À travailler</h3><ul>${r.work_on.map(x => `<li>${esc(x)}</li>`).join('')}</ul></div>
   <div class="card"><h3>💡 Pour la prochaine fois</h3><p>${esc(r.tip)}</p></div>` : `<div class="card err"><p>Bilan indisponible : ${esc(s.reportError)}</p></div>`}
+  <div class="card"><h3>Le niveau (${lvName('conv')}) était…</h3>${s.fb ? `<p class="mut">Merci, c'est noté : niveau ${lvName('conv')} pour la suite.</p>` : `<div class="grid2" style="grid-template-columns:repeat(3,1fr)"><button onclick="convFeedback(1)">😴<br>Trop facile</button><button onclick="convFeedback(0)">👌<br>Parfait</button><button onclick="convFeedback(-1)">🥵<br>Trop dur</button></div>`}</div>
   <p class="mut small">Tes fautes et les nouveaux mots sont devenus des cartes à réviser.</p>
   <button class="primary wide big" onclick="go('home')">Terminé</button>
   <button class="wide" onclick="startChat('${s.scenario}')">Refaire une conversation</button>`;
 };
+
+function convFeedback(d) {
+  V.sess.fb = d || 'ok'; // ton avis passe avant le calcul automatique
+  if (d && d !== V.sess.auto) shiftLevel('conv', d); else save(); // pas deux fois le même changement
+  render();
+}
 
 // ============ Apprendre ============
 VIEWS.learn = () => {
@@ -463,6 +583,7 @@ VIEWS.review = () => {
   if (!c) {
     const n = reviewDone; reviewQueue = null;
     if (n) { S.sessions.push({ t: now(), type: 'vocab', n }); save(); }
+    ensureVocab();
     if (V.express) return `<h1>Cartes faites ✅</h1><p class="sub">${n} carte${n > 1 ? 's' : ''} révisée${n > 1 ? 's' : ''}. Place à une mini-conversation de 3 échanges.</p><button class="primary big wide" onclick="startChat('surprise',3)">Commencer à parler</button><button class="wide" onclick="express=false;go('home')">Plus tard</button>`;
     return `<h1>C'est tout pour maintenant ✅</h1><p class="sub">${n ? `${n} carte${n > 1 ? 's' : ''} révisée${n > 1 ? 's' : ''}. ` : ''}Les cartes reviennent au bon moment pour que tu les retiennes.</p><button class="primary wide" onclick="go('talk')">Aller parler</button><button class="wide" onclick="go('learn')">Retour</button>`;
   }
@@ -482,6 +603,7 @@ VIEWS.review = () => {
 };
 function rate(g) {
   const c = reviewQueue[reviewIdx]; grade(c, g); reviewDone++;
+  track('vocab', [0, 0.3, 0.6, 1][g], 30, 0.8, 0.3);
   if (g === 0) reviewQueue.push(c); // on la revoit à la fin de la session
   reviewIdx++; reviewShown = false; render();
 }
@@ -528,7 +650,7 @@ VIEWS.lesson = () => {
   ${quiz.items.map((x, i) => { const a = quiz.answers[i]; return `<div class="card"><p><b>${i + 1}.</b> ${esc(x.q)}</p>
     ${x.c.map((c, j) => `<button class="choice ${a !== undefined ? (j === x.a ? 'good' : j === a ? 'wrong' : '') : ''}" ${a !== undefined ? 'disabled' : ''} onclick="answer(${i},${j})">${esc(c)}</button>`).join('')}
     ${a !== undefined ? `<p class="mut small" style="margin-top:8px">${a === x.a ? '✅' : '❌'} ${esc(x.e)}</p>` : ''}</div>`; }).join('')}
-  ${done === quiz.items.length ? `<div class="card"><div class="score">${good}/${quiz.items.length}</div><button class="primary wide" onclick="moreExercises()" ${quiz.loading ? 'disabled' : ''}>${quiz.loading ? 'Création des exercices…' : '✨ 5 nouveaux exercices (IA)'}</button><button class="wide" onclick="quiz=null;render()">Recommencer</button></div>` : ''}`;
+  ${done === quiz.items.length ? `<div class="card"><div class="score">${good}/${quiz.items.length}</div><p class="mut small" style="text-align:center">Exercices IA au niveau ${lvName('gram')}</p><button class="primary wide" onclick="moreExercises()" ${quiz.loading ? 'disabled' : ''}>${quiz.loading ? 'Création des exercices…' : '✨ 5 nouveaux exercices (IA)'}</button><button class="wide" onclick="quiz=null;render()">Recommencer</button></div>` : ''}`;
 };
 function answer(i, j) {
   quiz.answers[i] = j;
@@ -537,6 +659,7 @@ function answer(i, j) {
     const good = quiz.items.filter((x, k) => quiz.answers[k] === x.a).length;
     S.grammar[l.id] = { best: Math.max(good, S.grammar[l.id]?.best || 0), t: now() };
     S.sessions.push({ t: now(), type: 'grammar', topic: l.id, score: good, n: quiz.items.length }); save();
+    track('gram', good / quiz.items.length, 2, 0.9, 0.45);
   }
   render();
 }
@@ -547,7 +670,7 @@ async function moreExercises() {
   try {
     const r = await gemini({
       system: 'You create English grammar exercises for a French-speaking B1-B2 learner. Explanations in French, very short.',
-      contents: [{ role: 'user', parts: [{ text: `Crée 5 exercices à choix multiple (3 choix, une seule bonne réponse) sur : ${l.title}. Varie les situations (business, sport, santé, vie quotidienne).${mine ? ` Inspire-toi de ses vraies fautes : ${mine}.` : ''} Utilise ___ pour le trou.` }] }],
+      contents: [{ role: 'user', parts: [{ text: `Crée 5 exercices à choix multiple (3 choix, une seule bonne réponse) sur : ${l.title}. Niveau de difficulté : ${lvName('gram')} (${LEVEL_DESC[lv('gram')]})${lv('gram') >= 3 ? ', avec des pièges subtils et des phrases plus longues' : ''}. Varie les situations (business, sport, santé, vie quotidienne).${mine ? ` Inspire-toi de ses vraies fautes : ${mine}.` : ''} Utilise ___ pour le trou.` }] }],
       schema: obj({ exercises: { type: T.A, items: obj({ q: str('Sentence with ___'), c: { type: T.A, items: { type: T.S } }, a: { type: T.I, description: 'Index of the correct choice (0-2)' }, e: str('Explication courte en français') }) } }),
       temperature: 0.9,
     });
@@ -574,27 +697,35 @@ function diffWords(target, typed) {
   return { out, score: Math.round(L[0][0] / a.length * 100) };
 }
 VIEWS.dict = () => {
-  if (!dict) dict = { s: DICTATION[S.dictIdx % DICTATION.length], res: null, plays: 0 };
-  return `<button class="back" onclick="dict=null;go('learn')">‹ Apprendre</button><h1>Dictée</h1><p class="sub">Écoute autant de fois que tu veux, puis écris ce que tu entends.</p>
-  <div class="card" style="text-align:center"><button class="primary big" onclick="dict.plays++;speak(dict.s)">🔊 Écouter</button> <button class="big" onclick="dict.plays++;speak(dict.s,0.65)">🐢 Lentement</button></div>
+  if (!dict) dict = { ...nextItem('dict'), res: null, plays: 0 };
+  const head = `<button class="back" onclick="dict=null;go('learn')">‹ Apprendre</button><h1>Dictée</h1><p class="sub">Écoute autant de fois que tu veux, puis écris ce que tu entends. <span class="badge">Niveau ${lvName('dict')}</span></p>`;
+  if (dict.loading) return head + `<div class="card"><p class="dots">Je prépare des phrases de niveau ${lvName('dict')}</p></div>`;
+  return head + `
+  <div class="card" style="text-align:center"><button class="primary big" onclick="dict.plays++;speak(dict.s,dictRate())">🔊 Écouter</button> <button class="big" onclick="dict.plays++;speak(dict.s,0.65)">🐢 Lentement</button></div>
   ${dict.res ? `<div class="card"><div class="score">${dict.res.score}%</div><p style="font-size:18px">${dict.res.out.map(x => `<span class="${x.ok ? 'w-ok' : 'w-bad'}">${esc(x.w)}</span>`).join(' ')}</p><p class="mut small">Phrase exacte : ${esc(dict.s)}</p><p class="mut small">En vert les mots trouvés, en rouge ceux qui manquent ou sont faux.</p></div>
-  <button class="primary wide big" onclick="S.dictIdx++;save();dict=null;render()">Phrase suivante</button>`
+  <button class="primary wide big" onclick="if(!dict.ai)S.dictIdx++;save();dict=null;render()">Phrase suivante</button>`
   : `<form onsubmit="checkDict(event)"><textarea id="dtxt" rows="3" placeholder="Écris la phrase en anglais…" autocapitalize="off" autocorrect="off" spellcheck="false"></textarea><button class="primary wide big">Vérifier</button></form>`}
-  <p class="mut small" style="text-align:center">Phrase ${S.dictIdx % DICTATION.length + 1} sur ${DICTATION.length}</p>`;
+  <p class="mut small" style="text-align:center">${dict.ai ? 'Phrase créée par l\'IA pour ton niveau' : `Phrase ${S.dictIdx % DICTATION.length + 1} sur ${DICTATION.length}`}</p>`;
 };
 function checkDict(e) {
   e.preventDefault();
   const v = $('#dtxt').value.trim(); if (!v) return;
   dict.res = diffWords(dict.s, v);
-  S.sessions.push({ t: now(), type: 'dict', score: dict.res.score }); save(); render();
+  S.sessions.push({ t: now(), type: 'dict', score: dict.res.score }); save();
+  track('dict', dict.res.score / 100, 5, 0.9, 0.55);
+  render();
 }
+// La voix de la dictée accélère un peu avec le niveau.
+const dictRate = () => S.settings.rate * [0.85, 0.95, 1, 1.05, 1.1, 1.15][lv('dict')];
 
 // --- Prononciation
 let pron = null;
 VIEWS.pron = () => {
-  if (!pron) pron = { ...PRONUNCIATION[S.pronIdx % PRONUNCIATION.length], res: null };
+  if (!pron) pron = { ...nextItem('pron'), res: null };
   const r = pron.res;
-  return `<button class="back" onclick="if(recorder)stopRec();pron=null;go('learn')">‹ Apprendre</button><h1>Prononciation</h1><p class="sub">Écoute le modèle, puis lis la phrase à voix haute.</p>
+  const head = `<button class="back" onclick="if(recorder)stopRec();pron=null;go('learn')">‹ Apprendre</button><h1>Prononciation</h1><p class="sub">Écoute le modèle, puis lis la phrase à voix haute. <span class="badge">Niveau ${lvName('pron')}</span></p>`;
+  if (pron.loading) return head + `<div class="card"><p class="dots">Je prépare des phrases de niveau ${lvName('pron')}</p></div>`;
+  return head + `
   <div class="card"><span class="badge">${esc(pron.f)}</span><p style="font-size:22px;font-weight:650;margin-top:10px">${esc(pron.s)}</p><button class="ghost" onclick="speak(pron.s)">🔊 Modèle</button> <button class="ghost" onclick="speak(pron.s,0.65)">🐢 Lentement</button></div>
   ${r ? `<div class="card"><div class="score">${r.score}<span class="mut" style="font-size:20px">/100</span></div>
     <p style="font-size:18px;text-align:center">${(r.words || []).map(w => `<span class="${w.ok ? 'w-ok' : 'w-bad'}">${esc(w.word)}</span>`).join(' ')}</p>
@@ -603,7 +734,7 @@ VIEWS.pron = () => {
   ${pron.error ? `<div class="card err">${esc(pron.error)}</div>` : ''}
   <div style="text-align:center;margin:16px 0"><button class="mic ${pron.rec ? 'rec' : ''}" onclick="pronTap()" ${pron.busy ? 'disabled' : ''}>${pron.rec ? '■' : '🎙️'}</button>
   <div class="status" style="margin-top:8px">${pron.busy ? '<span class="dots">J\'analyse</span>' : pron.rec ? 'Lis la phrase… appuie pour terminer' : r ? 'Appuie pour réessayer' : 'Appuie et lis la phrase'}</div></div>
-  ${r ? `<button class="primary wide big" onclick="S.pronIdx++;save();pron=null;render()">Phrase suivante</button>` : ''}
+  ${r ? `<button class="primary wide big" onclick="if(!pron.ai)S.pronIdx++;save();pron=null;render()">Phrase suivante</button>` : ''}
   <p class="mut small">La note de l'IA est une estimation : elle aide à repérer les sons à travailler, ce n'est pas un examen officiel.</p>`;
 };
 async function pronTap() {
@@ -631,6 +762,7 @@ async function pronTap() {
     });
     pron.res = r;
     S.sessions.push({ t: now(), type: 'pron', score: r.score, spoken: Math.round(a.secs) }); save();
+    if (!pron.tracked) { pron.tracked = true; track('pron', r.score / 100, 4, 0.85, 0.5); } // seulement le 1er essai de chaque phrase
   } catch (e) { pron.error = e.message; }
   pron.busy = false; render();
 }
@@ -662,6 +794,8 @@ VIEWS.stats = () => {
     <div class="card"><div class="stat">${seen}</div><div class="mut small">cartes apprises</div></div>
     <div class="card"><div class="stat">${master}</div><div class="mut small">cartes maîtrisées (3 sem.+)</div></div>
   </div>
+  <div class="card"><h3>Niveau de difficulté</h3><p class="mut small">Il monte quand tu réussis souvent et baisse si c'est trop dur.</p>
+    ${Object.entries(SKILLS).map(([k, name]) => `<div class="row" style="margin-top:10px"><div style="width:120px">${name}</div><div class="grow progress" style="margin:0"><i style="width:${(lv(k) + 1) / LEVELS.length * 100}%"></i></div><b style="width:42px;text-align:right">${LEVELS[lv(k)]}</b></div>`).join('')}</div>
   <div class="card"><h3>Minutes parlées par semaine</h3>${bars(minW, lab)}</div>
   <div class="card"><h3>Fautes pour 10 phrases</h3><p class="mut small">Plus la barre baisse, mieux c'est.</p>${bars(errW, lab)}</div>
   <div class="card"><h3>Niveau estimé</h3>${levels.length ? `<div class="row" style="flex-wrap:wrap">${levels.map(s => `<div style="text-align:center"><div class="stat" style="font-size:20px">${esc(s.level)}</div><div class="mut small">${new Date(s.t).toLocaleDateString('fr-FR', { day: 'numeric', month: 'short' })}</div></div>`).join('<span class="mut">›</span>')}</div>` : '<p class="mut">Après ta première conversation.</p>'}</div>
