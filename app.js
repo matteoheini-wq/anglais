@@ -146,23 +146,30 @@ async function stopRec() {
 
 // ============ Gemini (IA gratuite de Google) ============
 const API = 'https://generativelanguage.googleapis.com/v1beta';
-async function pickModel(key) {
+// Liste des modèles à essayer, du meilleur au secours. Chaque modèle a son propre quota gratuit.
+async function pickModels(key) {
   const r = await fetch(`${API}/models?pageSize=200`, { headers: { 'x-goog-api-key': key } });
   if (!r.ok) throw new Error(r.status === 400 || r.status === 403 ? 'Cette clé ne marche pas. Vérifie que tu l\'as copiée en entier.' : `Erreur Google (${r.status}).`);
   const { models = [] } = await r.json();
   const ok = models.filter(m => (m.supportedGenerationMethods || []).includes('generateContent')).map(m => m.name.replace('models/', ''));
-  // Le modèle « flash » stable le plus récent : rapide et inclus dans la formule gratuite.
-  const flash = ok.map(n => ({ n, v: (n.match(/^gemini-(\d+(?:\.\d+)?)-flash$/) || [])[1] })).filter(x => x.v).sort((a, b) => b.v - a.v);
-  if (flash.length) return flash[0].n;
-  if (ok.includes('gemini-flash-latest')) return 'gemini-flash-latest';
-  return ok.find(n => /flash/.test(n) && !/image|tts|live|audio/.test(n)) || 'gemini-2.5-flash';
+  const byVersion = re => ok.map(n => ({ n, v: +((n.match(re) || [])[1]) })).filter(x => x.v).sort((a, b) => b.v - a.v).map(x => x.n);
+  const list = [
+    ...byVersion(/^gemini-(\d+(?:\.\d+)?)-flash$/).slice(0, 2),      // « flash » stables les plus récents
+    ...ok.filter(n => n === 'gemini-flash-latest'),
+    ...byVersion(/^gemini-(\d+(?:\.\d+)?)-flash-lite$/).slice(0, 1), // plus léger, souvent moins chargé
+    ...ok.filter(n => n === 'gemini-flash-lite-latest'),
+  ];
+  const uniq = [...new Set(list)];
+  return uniq.length ? uniq : [ok.find(n => /flash/.test(n) && !/image|tts|live|audio/.test(n)) || 'gemini-2.5-flash'];
 }
-let noThinkingCfg = false;
-async function gemini({ system, contents, schema, temperature = 0.7 }) {
-  const { key } = S.settings;
-  if (!key) throw new Error('Ajoute d\'abord ta clé Gemini dans Réglages.');
-  if (!S.settings.model) { S.settings.model = await pickModel(key); save(); }
-  const model = S.settings.model;
+async function ensureModels() {
+  if (!S.settings.models?.length) { S.settings.models = await pickModels(S.settings.key); S.settings.model = S.settings.models[0]; save(); }
+  return S.settings.models;
+}
+const wait = ms => new Promise(r => setTimeout(r, ms));
+let noThinkingCfg = false, busyWarned = 0;
+// Un seul appel à un modèle. Renvoie le JSON, ou lance une erreur avec .status.
+async function callModel(model, { system, contents, schema, temperature }) {
   const gen = { responseMimeType: 'application/json', responseSchema: schema, temperature };
   // Réponses plus rapides : on coupe la « réflexion » longue quand le modèle le permet.
   if (!noThinkingCfg) {
@@ -173,19 +180,43 @@ async function gemini({ system, contents, schema, temperature = 0.7 }) {
   if (system) body.systemInstruction = { parts: [{ text: system }] };
   let r;
   try {
-    r = await fetch(`${API}/models/${model}:generateContent`, { method: 'POST', headers: { 'Content-Type': 'application/json', 'x-goog-api-key': key }, body: JSON.stringify(body) });
-  } catch { throw new Error('Pas de connexion internet.'); }
+    r = await fetch(`${API}/models/${model}:generateContent`, { method: 'POST', headers: { 'Content-Type': 'application/json', 'x-goog-api-key': S.settings.key }, body: JSON.stringify(body) });
+  } catch { throw Object.assign(new Error('Pas de connexion internet.'), { status: 0 }); }
   if (!r.ok) {
     const txt = await r.text();
-    if (r.status === 400 && /thinking/i.test(txt) && !noThinkingCfg) { noThinkingCfg = true; return gemini({ system, contents, schema, temperature }); }
-    if (r.status === 404) { S.settings.model = ''; save(); throw new Error('Le modèle a changé chez Google. Réessaie, l\'appli en choisit un nouveau.'); }
-    if (r.status === 429) throw new Error('Limite gratuite atteinte. Attends une minute et réessaie (si ça continue, c\'est la limite du jour).');
-    if (r.status === 400 || r.status === 403) throw new Error(/API key/i.test(txt) ? 'Ta clé Gemini n\'est pas valide. Vérifie-la dans Réglages.' : 'Google a refusé la demande. Réessaie.');
-    throw new Error(`Google ne répond pas (${r.status}). Réessaie dans un instant.`);
+    if (r.status === 400 && /thinking/i.test(txt) && !noThinkingCfg) { noThinkingCfg = true; return callModel(model, { system, contents, schema, temperature }); }
+    throw Object.assign(new Error(txt), { status: r.status, txt });
   }
   const j = await r.json();
   const text = (j.candidates?.[0]?.content?.parts || []).map(p => p.text || '').join('');
-  try { return JSON.parse(text); } catch { throw new Error('Réponse illisible de l\'IA. Réessaie.'); }
+  try { return JSON.parse(text); } catch { throw Object.assign(new Error('Réponse illisible de l\'IA. Réessaie.'), { status: 'json' }); }
+}
+async function gemini(req) {
+  if (!S.settings.key) throw new Error('Ajoute d\'abord ta clé Gemini dans Réglages.');
+  const models = await ensureModels();
+  const today = dayKey(now());
+  S.settings.spent ??= {};
+  // Les modèles dont le quota du jour est épuisé passent en dernier.
+  const order = [...models].sort((a, b) => (S.settings.spent[a] === today) - (S.settings.spent[b] === today));
+  let last = null, quota = false;
+  for (const model of order) {
+    for (let attempt = 0; attempt < 2; attempt++) {
+      try { return await callModel(model, req); }
+      catch (e) {
+        last = e;
+        if (e.status === 0) throw e; // pas d'internet : inutile d'insister
+        if (e.status === 400 || e.status === 403) throw new Error(/API key/i.test(e.txt || '') ? 'Ta clé Gemini n\'est pas valide. Vérifie-la dans Réglages.' : 'Google a refusé la demande. Réessaie.');
+        if (e.status === 404) { S.settings.models = null; save(); break; } // modèle retiré : on passe au suivant
+        if (e.status === 429) { quota = true; if (/per ?day|PerDay/i.test(e.txt || '')) { S.settings.spent[model] = today; save(); } break; }
+        // 500, 503, 504 : Google surchargé. On attend un peu, puis on réessaie ou on change de modèle.
+        if (Date.now() - busyWarned > 20000) { busyWarned = Date.now(); toast('Google est surchargé, je réessaie…'); }
+        await wait(attempt ? 2500 : 1200);
+      }
+    }
+  }
+  if (quota) throw new Error('Limite gratuite atteinte sur tous les modèles. Attends une minute et réessaie (si ça continue, c\'est la limite du jour).');
+  if (last?.status === 'json') throw last;
+  throw new Error('Google est surchargé en ce moment. Réessaie dans une minute.');
 }
 const T = { S: 'STRING', O: 'OBJECT', A: 'ARRAY', B: 'BOOLEAN', I: 'INTEGER' };
 const obj = (props, req) => ({ type: T.O, properties: props, required: req || Object.keys(props) });
@@ -901,9 +932,9 @@ VIEWS.settings = () => {
 };
 async function saveKey() {
   const k = $('#key').value.trim();
-  if (!k) { S.settings.key = ''; S.settings.model = ''; save(); return render(); }
+  if (!k) { S.settings.key = ''; S.settings.model = ''; S.settings.models = null; save(); return render(); }
   toast('Test de la clé…');
-  try { const m = await pickModel(k); S.settings.key = k; S.settings.model = m; save(); toast('Clé valide ✅ Tu peux parler !'); render(); }
+  try { const m = await pickModels(k); S.settings.key = k; S.settings.models = m; S.settings.model = m[0]; save(); toast('Clé valide ✅ Tu peux parler !'); render(); }
   catch (e) { toast(e.message, 4500); }
 }
 function exportData() {
